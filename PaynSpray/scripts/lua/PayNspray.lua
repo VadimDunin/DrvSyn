@@ -376,6 +376,7 @@ function PayNSpray:DoUpdate(dt)
 
 	if (not REPAIR_MSG_SHOWN) and REPAIR_COUNTER <= MSG_THRESHOLD then
 		REPAIR_MSG_SHOWN = true
+		playerCar:Lock(true)   -- забрать управление
 		gameHUD:ShowScreenMessage(MSG_REPAIRING, 3.0)
 	end
 
@@ -386,6 +387,7 @@ function PayNSpray:DoUpdate(dt)
 		REPAIR_DONE = true
 
 		local ok = pcall(function() playerCar:Repair(true) end)
+		playerCar:Lock(false)  -- вернуть
 		if ok then
 			self:ResprayCar(playerCar)
 			gameHUD:ShowScreenMessage(MSG_PAYNSPRAY, 3.0)
