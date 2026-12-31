@@ -6,7 +6,7 @@ local PaynSprayAddon = {
 	
 	Settings = {
 		Enabled = 1,
-		Debug   = 0,
+		Debug   = 1,
 	}
 }
 

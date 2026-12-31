@@ -1,9 +1,11 @@
 -- PayNSpray.lua — бесплатный pay'n'spray в зонах (счётчик как bustedmeter)
 
 -- ================= ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ =================
-REPAIR_COUNTER_START = 150   -- начальное значение счётчика
+REPAIR_COUNTER_START = 120   -- начальное значение счётчика
 REPAIR_STEP          = 5     -- сколько единиц снимать за секунду
 MSG_THRESHOLD        = 100   -- порог вывода сообщения "Repar in progress..."
+SPEED_STOP_EPS = 0.1  -- скорость ниже этого = машина стоит (единицы движка уточним по логу)
+
 
 REPAIR_COUNTER   = REPAIR_COUNTER_START  -- текущее значение счётчика
 REPAIR_MSG_SHOWN = false                 -- сообщение "Repar in progress" уже показано
@@ -15,10 +17,10 @@ DEBUG_ON = 0  -- 1: отладочные выводы (строка Z:... POS:..
 DEBUG_INTERVAL      = 1.0
 NOTAIL_MSG_INTERVAL = 3.0  -- период повтора сообщения о погоне
 
-MSG_PAYNSPRAY = "pay n spray... now its for free..."
-MSG_REPAIRING = "Repar in progress... stan by..."
-MSG_NOTAIL    = "Pay n Spray - no tail please...."
-MSG_SPOTTED   = "You got spotted - getta out of there"
+MSG_PAYNSPRAY = "Pay n spray... now its for free..."
+MSG_REPAIRING = "Repair in progress... stand by..."
+MSG_NOTAIL    = "Pay n Spray - no tail please... Getta out of there!!!"
+MSG_SPOTTED   = "You got spotted - getta out of there!!!"
 
 -- ================= ЗОНЫ =================
 ZONES = {
@@ -33,6 +35,65 @@ ZONES = {
 		{ 98,  -63 },
 		{ 97,  -18 },
 		{ 110, -18 },
+	},
+	{ -- Небезопасное место
+		{ -242, 74 },
+		{ -222, 74 },
+		{ -222, 32 },
+		{ -241, 32 },
+	},
+	{ -- Рядом с ним
+		{ -270, 172 },
+		{ -206, 174 },
+		{ -206, 138 },
+		{ -270, 138 },
+	},
+	{ -- Первое примеченное
+		{ 600, 754 },
+		{ 631, 758 },
+		{ 631, 742 },
+		{ 600, 742 },
+	},
+	{ -- Укромное место
+		{ 561, 628 },
+		{ 581, 628 },
+		{ 581, 593 },
+		{ 562, 594 },
+	},
+	{ -- Набережная
+		{ 576, 427 },
+		{ 611, 427 },
+		{ 611, 401 },
+		{ 576, 401 },
+	},
+	{ -- Проулок Bay Strip
+		{ 396, 203 },
+		{ 416, 203 },
+		{ 416, 176 },
+		{ 398, 176 },
+	},
+	{ -- Проулок между зданиями
+		{ 1046, 178 },
+		{ 1064, 160 },
+		{ 1051, 160 },
+	},
+	{ -- Закуток у набережной
+		{ 914, 183 },
+		{ 939, 189 },
+		{ 942, 183 },
+		{ 942, 161 },
+	},
+	{ -- Скрытая арена
+		{ 585, -296 },
+		{ 620, -296 },
+		{ 671, -441 },
+		{ 623, -441 },
+	},
+	{ -- Большая арена (испр.)
+		{ 571, -700 },
+		{ 571, -582 },
+		{ 657, -621 },
+		{ 658, -699 },
 	},
 }
 
@@ -192,6 +253,13 @@ local function getDamage(car)
 	return nil
 end
 
+local function getSpeed(car)
+	local ok, v = pcall(function() return car:GetSpeed() end)
+	if ok and type(v) == "number" then return v end
+	return nil
+end
+
+
 function PayNSpray:ResetRepairCounter()
 	if (self.Settings.Debug or 0) >= 1 then
 		print("[PnS] counter RESET\n")
@@ -250,6 +318,24 @@ function PayNSpray:DoUpdate(dt)
 		end
 		return
 	end
+
+		-- таймер идёт только пока машина стоит в зоне
+	local speed = getSpeed(playerCar)
+	local standing = (speed == nil) or (speed <= SPEED_STOP_EPS)  -- fail-safe: API нет — считаем стоящей
+
+	if not standing then
+		-- едем: таймер на старт, сообщение отматываем, но DONE и SPOTTED не трогаем —
+		-- они сбрасываются только выездом из зоны
+		if REPAIR_COUNTER ~= REPAIR_COUNTER_START or REPAIR_MSG_SHOWN then
+			REPAIR_COUNTER   = REPAIR_COUNTER_START
+			REPAIR_MSG_SHOWN = false
+			if debugOn then
+				print(string.format("[PnS] counter RESET (moving, speed %.2f)\n", speed or -1))
+			end
+		end
+		return
+	end
+
 
 	-- внутри зоны
 	if REPAIR_DONE then
