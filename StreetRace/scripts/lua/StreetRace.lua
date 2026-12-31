@@ -1,20 +1,23 @@
 -- ============================================================================
--- Street Race 0.0.2 + выбывание + лидерство + страж игрока
--- + ротация персональностей + максимальный разгон соперника
+-- Street Race 0.0.2 + мягкое выбывание + лидер + страж игрока + ротация
+-- персональностей + максимальный разгон соперника + диагностика повторной
+-- конвертации
 -- Уличные гонки: игрок стоит и трижды сигналит -> ближайшая стоящая машина
 -- становится соперником. Отсчёт 3-2-1-Go, маршрут из чекпоинтов.
 -- Маркер маршрута: точка на карте + указатель направления (механизм
 -- gameHUD:AddMapTargetPoint из CheckpointGame).
 --
--- ДОБАВЛЕНО К 0.0.2:
---  1. МЯГКОЕ ВЫБЫВАНИЕ: если соперник деспавнился (отрыв от игрока) -
---     гонка НЕ отменяется, игрок едет маршрут один до финиша.
---     Отмена осталась только для застрявшего соперника.
---  2. Пробник флагов удержания машины от деспавна (applyDespawnGuard),
---     снятие при завершении гонки (removeDespawnGuard).
---  3. Причина отмены печатается всегда: rival stuck,
---     время гонки, последняя дистанция до соперника, последняя позиция.
---  4. Периодический лог дистанции до соперника раз в 2 секунды.
+-- ДОБАВЛЕНО:
+--  1. МЯГКОЕ ВЫБЫВАНИЕ: деспавн соперника не отменяет гонку - игрок едет один.
+--     Отмена осталась для застрявшего соперника и застрявшего игрока.
+--  2. Индикация лидера: сравнение по номеру чекпоинта, затем по дистанции.
+--     Сообщения только при смене лидера + стартовое объявление.
+--  3. Страж игрока: стоит 5 секунд -> Race aborted.
+--  4. Ротация персональностей соперника: racer -> gangster -> cop по кругу.
+--  5. Максимальный разгон соперника: RivalTorqueScale + RivalMaxSpeed.
+--  6. НОВОЕ: вчерашний соперник исключается из поиска (гипотеза: после
+--     cleanup машина остаётся без рабочего AI), пошаговый лог конвертации
+--     и возврата в трафик.
 -- ============================================================================
 
 local DEFAULTS = {
@@ -27,21 +30,21 @@ local DEFAULTS = {
 	RivalSpeedEps       = 0.1,    -- м/с: порог "машина стоит на месте"
 	RivalStuckTime      = 8.0,    -- секунд: соперник не едет вовсе -> отмена гонки
 	CheckpointStuckTime = 3.0,    -- секунд: соперник застрял у чекпоинта -> пропустить
-	PlayerStuckTime     = 5.0,    -- секунд: игрок стоит на месте -> отмена гонки
-	LeadMsgCooldown     = 3.0,    -- секунд между сообщениями о смене лидера
-	LeadAnnounceDelay   = 1.2,    -- задержка стартового сообщения о лидере
-	ShowInitialLead     = true,   -- показывать статус лидера один раз после "Go"
-
-	-- персональности соперника по кругу: racer -> gangster -> cop -> racer...
-	RivalPersonalities = { "racer", "gangster", "cop" },
-
-	-- максимальный разгон соперника
-	RivalTorqueScale = 2.0,       -- множитель крутящего момента
-	RivalMaxSpeed    = 300.0,     -- максимальная скорость (км/ч)
+	PlayerStuckTime     = 5.0,    -- секунд: игрок стоит -> отмена гонки
 
 	RaceLengthShort  = true,      -- гонка из 1 точки
 	RaceLengthMedium = true,      -- гонка из 2 точек
 	RaceLengthLong   = true,      -- гонка из 3 точек
+
+	LeadMsgCooldown    = 3.0,     -- сек между сообщениями о лидере
+	LeadAnnounceDelay  = 1.2,     -- задержка стартового объявления лидера
+	ShowInitialLead    = true,    -- показывать стартовый статус лидера
+
+	-- ротация персональностей соперника по номеру гонки
+	RivalPersonalities = { "racer", "gangster", "cop" },
+
+	RivalTorqueScale   = 2.0,     -- множитель тяги соперника
+	RivalMaxSpeed      = 300.0,   -- потолок скорости соперника
 
 	-- чекпоинты из миссий: { позиция, радиус }; радиус 0 = финиш (FinishRadius)
 	RacePoints = {
@@ -87,62 +90,11 @@ return function(userSettings)
 	end
 
 	print(string.format(
-		"[SR] Settings after init: Enabled=%s Debug=%s StartRadius=%g PlayerStuckTime=%g Torque=%g MaxSpeed=%g personalities=%d short=%s medium=%s long=%s\n",
+		"[SR] Settings after init: Enabled=%s Debug=%s StartRadius=%g short=%s medium=%s long=%s personalities=%s\n",
 		tostring(Settings.Enabled), tostring(Settings.Debug),
-		Settings.StartRadius, Settings.PlayerStuckTime,
-		Settings.RivalTorqueScale, Settings.RivalMaxSpeed,
-		#Settings.RivalPersonalities,
-		tostring(Settings.RaceLengthShort), tostring(Settings.RaceLengthMedium), tostring(Settings.RaceLengthLong)))
-
-	------------------------------------------------------------------------
-	-- ДАМПЕР ЗВУКОВОГО API (диагностика): ищем, чем играть музыку
-	-- Ничего не вызываем - только печатаем имена и типы. Безопасно.
-	------------------------------------------------------------------------
-	-- [SR] sound call-probe
-	if sounds then
-		-- lowercase-глобали, которые мы не проверяли в прошлый раз
-		for _,g in ipairs({ "music", "snd", "sound", "audio", "ambient" }) do
-			if _G[g] ~= nil then
-				local ok, mt = pcall(getmetatable, _G[g])
-				if ok and mt and mt.__name then
-					LogMsg(string.format("[SR] soundapi: global '%s' = %s (%s)", g, type(_G[g]), mt.__name))
-				else
-					LogMsg(string.format("[SR] soundapi: global '%s' = %s", g, type(_G[g])))
-				end
-			end
-		end
-
-		-- кандидаты на «проиграть звук/музыку»
-		local candidates = {
-			"EmitSound", "Emit2DSound", "EmitSoundEvent", "PlaySound", "PlaySound2D",
-			"PlayMusic", "PlayMusicEvent", "StopSound", "StopMusic", "StopSoundEvent",
-			"CreateSoundEvent", "CreateEmitter", "CreateSoundEmitter",
-			"SetMusicState", "SetMusicMood", "SetMusic", "Precache",
-		}
-		for _,name in ipairs(candidates) do
-			local ok, m = pcall(function() return sounds[name] end)
-			if ok and m ~= nil then
-				LogMsg(string.format("[SR] soundapi: sounds.%s exists (%s)", name, type(m)))
-				if type(m) == "function" then
-					-- вызов без аргументов: ошибка в логе покажет ожидаемую сигнатуру
-					local ok2, err = pcall(m, sounds)
-					if ok2 then
-						LogMsg(string.format("[SR] soundapi:   call OK (внезапно сработало без аргументов!)"))
-					else
-						LogMsg(string.format("[SR] soundapi:   call error: %s", tostring(err)))
-					end
-				end
-			end
-		end
-	end
-
-
-	-- запуск один раз при инициализации мода
-	if sounds ~= nil then
-		dumpSoundAPI()
-	else
-		print("[SR] soundapi: global 'sounds' не найден\n")
-	end
+		Settings.StartRadius,
+		tostring(Settings.RaceLengthShort), tostring(Settings.RaceLengthMedium), tostring(Settings.RaceLengthLong),
+		tostring(#(Settings.RivalPersonalities or {}))))
 
 	------------------------------------------------------------------------
 	-- состояние гонки
@@ -159,7 +111,14 @@ return function(userSettings)
 		playerIdx      = 0,       -- текущий чекпоинт игрока
 		rivalIdx       = 0,       -- текущий чекпоинт соперника
 		stuckTime      = 0.0,     -- сколько секунд соперник стоит
+		playerStuck    = 0.0,     -- сколько секунд стоит игрок
 		markerHandle   = nil,     -- хэндл точки-цели на карте
+
+		-- лидерство: 1 - ведёт игрок, -1 - соперник, 0 - не определено
+		leadState        = 0,
+		leadAnnounced    = false, -- стартовое объявление уже показано
+		leadPendingTimer = 0.0,   -- таймер задержки стартового объявления
+		leadMsgCooldown  = 0.0,   -- кулдаун сообщений о смене лидера
 
 		-- диагностика
 		despawnGuard   = nil,     -- имя сработавшего флага удержания (или nil)
@@ -168,19 +127,12 @@ return function(userSettings)
 		lastRivalPos   = nil,     -- последняя известная позиция соперника
 		lastDistLog    = 0.0,     -- таймер периодического лога дистанции
 
-		-- лидерство
-		leadState        = 0,     -- 1 игрок ведёт, -1 соперник, 0 не определено
-		leadAnnounced    = false, -- стартовое сообщение уже показано
-		leadPendingTimer = 0.0,   -- таймер задержки стартового сообщения
-		leadMsgTimer     = 0.0,   -- кулдаун сообщений о смене лидера
-
-		-- страж игрока
-		playerStuckTime = 0.0,    -- сколько секунд стоит игрок
-
 		-- ротация персональностей
-		raceNumber  = 0,          -- номер гонки (не сбрасывается между гонками)
-		personality = nil,        -- персональность текущего соперника
+		raceNumber     = 0,       -- номер начавшейся гонки (инкремент на "Go")
 	}
+
+	-- соперник предыдущей гонки - исключается из поиска в следующей
+	local prevRivalRef = nil
 
 	------------------------------------------------------------------------
 	-- допрос API: геттеры скорости, имени и водителя
@@ -382,7 +334,7 @@ return function(userSettings)
 
 	------------------------------------------------------------------------
 	-- отмена с диагностикой - причина всегда в логе
-	-- (используется только для застрявшего соперника)
+	-- (для застрявшего соперника и застрявшего игрока)
 	------------------------------------------------------------------------
 	local function abortRace(reason)
 		print(string.format(
@@ -396,7 +348,8 @@ return function(userSettings)
 	end
 
 	------------------------------------------------------------------------
-	-- поиск соперника: ближайшая стоящая живая машина с водителем, без погони
+	-- поиск соперника: ближайшая стоящая живая машина с водителем, без погони,
+	-- не совпадающая с соперником предыдущей гонки
 	------------------------------------------------------------------------
 	local function findRival(playerPos)
 		local playerCar = gameses:GetPlayerCar()
@@ -439,12 +392,15 @@ return function(userSettings)
 					d = -1
 				end
 
+				local isPrev = (car == prevRivalRef)
+
 				if Settings.Debug then
-					print(string.format("[SR]  cand %d: name='%s' speed=%s drv=%s pursued=%s alive=%s dist=%.1f\n",
-						i, name, tostring(speed), tostring(drv), tostring(pursued), tostring(alive), d))
+					print(string.format("[SR]  cand %d: name='%s' speed=%s drv=%s pursued=%s alive=%s dist=%.1f prev=%s\n",
+						i, name, tostring(speed), tostring(drv), tostring(pursued), tostring(alive), d, tostring(isPrev)))
 				end
 
 				if car ~= playerCar
+					and not isPrev
 					and alive
 					and drv
 					and speed ~= nil and speed <= Settings.RivalSpeedEps
@@ -596,6 +552,7 @@ return function(userSettings)
 
 	------------------------------------------------------------------------
 	-- соперник: перевод в гонщика и обратно в трафик
+	-- (с пошаговым логом каждого вызова - диагностика повторной конвертации)
 	------------------------------------------------------------------------
 	local function convertRivalToRacer(rival)
 		local stats = {
@@ -613,24 +570,55 @@ return function(userSettings)
 		end
 		RACE.rivalStats = stats
 
-		-- максимальный разгон соперника (восстанавливается в cleanupRival)
-		pcall(function() rival:SetTorqueScale(Settings.RivalTorqueScale) end)
-		pcall(function() rival:SetMaxSpeed(Settings.RivalMaxSpeed) end)
+		print(string.format(
+			"[SR] convert: saved torque=%s maxSpeed=%s handling=%s\n",
+			tostring(stats.torqueScaleSaved), tostring(stats.maxSpeedSaved), tostring(stats.handlingTypeSaved)))
 
 		-- убираем обычный трафик-AI
-		pcall(function() rival:RemoveComponent(TrafficAIComponent) end)
+		local okRm, errRm = pcall(function() rival:RemoveComponent(TrafficAIComponent) end)
+		print(string.format("[SR] convert: remove TrafficAI ok=%s err=%s\n",
+			tostring(okRm), tostring(errRm)))
 
 		-- вешаем активную жизнь: едет по маршруту и останавливается на финише
-		local ok, err = pcall(function()
-			local ai = rival:AddComponent(ActiveLifeAIComponent)
-			pcall(function() ai:SetPersonalityType(RACE.personality or "racer") end)
-			pcall(function() ai:SetTargetPosition(RACE.route[1][1]) end)
-			pcall(function() ai:SetBehaviourType(AI_BEHAVIOUR_STOP_AT_POSITION) end)
-		end)
-		if not ok then
-			print("[SR] rival AI setup failed: " .. tostring(err) .. "\n")
+		local okAdd, ai = pcall(function() return rival:AddComponent(ActiveLifeAIComponent) end)
+		print(string.format("[SR] convert: add ActiveLifeAI ok=%s ai=%s\n",
+			tostring(okAdd), tostring(ai)))
+
+		if not okAdd then
+			print("[SR] rival AI setup failed: add component\n")
 			return false
 		end
+		if ai == nil then
+			print("[SR] rival AI setup failed: AddComponent returned nil\n")
+			return false
+		end
+
+		-- персональность по номеру гонки
+		local persList = Settings.RivalPersonalities or {}
+		local persName = persList[(RACE.raceNumber - 1) % #persList + 1] or "racer"
+		print(string.format("[SR] rival personality: %s (race #%d)\n", persName, RACE.raceNumber))
+
+		local okP1, errP1 = pcall(function() ai:SetPersonalityType(persName) end)
+		print(string.format("[SR] convert: SetPersonalityType(%s) ok=%s err=%s\n",
+			persName, tostring(okP1), tostring(errP1)))
+
+		local okT, errT = pcall(function() ai:SetTargetPosition(RACE.route[1][1]) end)
+		print(string.format("[SR] convert: SetTargetPosition ok=%s err=%s\n",
+			tostring(okT), tostring(errT)))
+
+		local okB, errB = pcall(function() ai:SetBehaviourType(AI_BEHAVIOUR_STOP_AT_POSITION) end)
+		print(string.format("[SR] convert: SetBehaviourType ok=%s err=%s\n",
+			tostring(okB), tostring(errB)))
+
+		-- разгон соперника
+		local okTor, errTor = pcall(function() rival:SetTorqueScale(Settings.RivalTorqueScale) end)
+		print(string.format("[SR] convert: SetTorqueScale(%g) ok=%s err=%s\n",
+			Settings.RivalTorqueScale, tostring(okTor), tostring(errTor)))
+
+		local okSpd, errSpd = pcall(function() rival:SetMaxSpeed(Settings.RivalMaxSpeed) end)
+		print(string.format("[SR] convert: SetMaxSpeed(%g) ok=%s err=%s\n",
+			Settings.RivalMaxSpeed, tostring(okSpd), tostring(errSpd)))
+
 		return true
 	end
 
@@ -647,17 +635,29 @@ return function(userSettings)
 			return
 		end
 
+		-- запоминаем: эту машину не берём в следующую гонку
+		prevRivalRef = rival
+
 		-- снимаем флаг удержания до возврата в трафик
 		removeDespawnGuard(rival)
 
-		pcall(function()
-			local ai = rival:GetComponent(ActiveLifeAIComponent)
-			if ai ~= nil then
-				pcall(function() ai:ResetTarget() end)
-			end
-			rival:RemoveComponent(ActiveLifeAIComponent)
-			rival:AddComponent(TrafficAIComponent)
-		end)
+		local okGet, ai = pcall(function() return rival:GetComponent(ActiveLifeAIComponent) end)
+		print(string.format("[SR] cleanup: GetComponent(ActiveLifeAI) ok=%s ai=%s\n",
+			tostring(okGet), tostring(ai)))
+
+		if okGet and ai ~= nil then
+			local okRst, errRst = pcall(function() ai:ResetTarget() end)
+			print(string.format("[SR] cleanup: ResetTarget ok=%s err=%s\n",
+				tostring(okRst), tostring(errRst)))
+		end
+
+		local okRmA, errRmA = pcall(function() rival:RemoveComponent(ActiveLifeAIComponent) end)
+		print(string.format("[SR] cleanup: remove ActiveLifeAI ok=%s err=%s\n",
+			tostring(okRmA), tostring(errRmA)))
+
+		local okAddT, errAddT = pcall(function() rival:AddComponent(TrafficAIComponent) end)
+		print(string.format("[SR] cleanup: add TrafficAI ok=%s err=%s\n",
+			tostring(okAddT), tostring(errAddT)))
 
 		if RACE.rivalStats ~= nil then
 			pcall(function() rival:SetTorqueScale(RACE.rivalStats.torqueScaleSaved) end)
@@ -686,6 +686,7 @@ return function(userSettings)
 		RACE.playerIdx = 0
 		RACE.rivalIdx = 0
 		RACE.stuckTime = 0.0
+		RACE.playerStuck = 0.0
 		RACE.startTime = 0.0
 		RACE.lastRivalDist = -1.0
 		RACE.lastRivalPos = nil
@@ -693,9 +694,7 @@ return function(userSettings)
 		RACE.leadState = 0
 		RACE.leadAnnounced = false
 		RACE.leadPendingTimer = 0.0
-		RACE.leadMsgTimer = 0.0
-		RACE.playerStuckTime = 0.0
-		RACE.personality = nil
+		RACE.leadMsgCooldown = 0.0
 	end
 
 	------------------------------------------------------------------------
@@ -798,21 +797,6 @@ return function(userSettings)
 				RACE.countdownShown = 1
 				RACE.state = "COUNTDOWN"
 
-				-- персональность соперника по кругу (номер присваивается на "Go")
-				RACE.personality = nil
-				if type(Settings.RivalPersonalities) == "table" and #Settings.RivalPersonalities > 0 then
-					RACE.personality = Settings.RivalPersonalities[(RACE.raceNumber % #Settings.RivalPersonalities) + 1]
-					print(string.format("[SR] rival personality: %s (race #%d)\n",
-						RACE.personality, RACE.raceNumber + 1))
-				end
-
-				-- лидерство: начальное состояние, стартовое сообщение после "Go"
-				RACE.leadState = 0
-				RACE.leadAnnounced = false
-				RACE.leadPendingTimer = Settings.LeadAnnounceDelay
-				RACE.leadMsgTimer = 0.0
-				RACE.playerStuckTime = 0.0
-
 				-- запрещаем деспавн соперника на всё время гонки
 				applyDespawnGuard(rival)
 
@@ -861,9 +845,8 @@ return function(userSettings)
 					print(string.format(
 						"[SR] rival despawned during countdown (last dist %.1fm) - retiring, player leads until finish\n",
 						RACE.lastRivalDist))
-					RACE.leadState = 1
 					cleanupRival()
-					RACE.rival = nil
+					RACE.leadState = 1
 					showMessage("You are leading now...")
 				end
 			end
@@ -877,23 +860,30 @@ return function(userSettings)
 				else
 					showMessage("Go go go!!!")
 
+					-- номер гонки тратится только на реальном старте
+					RACE.raceNumber = RACE.raceNumber + 1
+
 					if RACE.rival ~= nil and objects:IsValidObject(RACE.rival) then
-						RACE.raceNumber = RACE.raceNumber + 1 -- фальстарт номер не тратит
 						local ok = convertRivalToRacer(RACE.rival)
 						if not ok then
 							resetRace()
 							return
 						end
 					elseif RACE.rival ~= nil then
-						-- невалиден прямо на старте: выбывает, игрок едет один
-						RACE.leadState = 1
+						-- невалиден прямо на старте: выбывает, гонка продолжается
+						print("[SR] rival invalid at Go - retiring, player leads until finish\n")
 						cleanupRival()
-						RACE.rival = nil
+						RACE.leadState = 1
 						showMessage("You are leading now...")
 					end
 					-- если RACE.rival == nil (выбыл в отсчёте) - просто едем один
 
+					-- стартовое объявление лидера с задержкой
+					RACE.leadPendingTimer = Settings.LeadAnnounceDelay
+					RACE.leadAnnounced = false
+
 					RACE.stuckTime = 0.0
+					RACE.playerStuck = 0.0
 					RACE.state = "RACING"
 				end
 			end
@@ -922,9 +912,8 @@ return function(userSettings)
 					print(string.format(
 						"[SR] rival lost (despawn) at %s, dist %.1fm, time %.1fs - retiring, player leads until finish\n",
 						posStr, RACE.lastRivalDist, RACE.startTime))
-					RACE.leadState = 1
 					cleanupRival()
-					RACE.rival = nil
+					RACE.leadState = 1
 					showMessage("You are leading now...")
 				end
 			end
@@ -943,36 +932,6 @@ return function(userSettings)
 					print(string.format("[SR] rival dist: %.1fm (elapsed %.1fs)\n",
 						RACE.lastRivalDist, RACE.startTime))
 				end
-			end
-
-			----------------------------------------------------------------
-			-- стартовый статус лидера: один раз, с задержкой после "Go",
-			-- чтобы не перекрывать "Go go go!!!"
-			----------------------------------------------------------------
-			if RACE.rival ~= nil and Settings.ShowInitialLead and not RACE.leadAnnounced then
-				RACE.leadPendingTimer = RACE.leadPendingTimer - dt
-				if RACE.leadPendingTimer <= 0 then
-					RACE.leadAnnounced = true
-					if RACE.leadState == 1 then
-						showMessage("You are leading now...")
-					elseif RACE.leadState == -1 then
-						showMessage("You are second, hurry up...")
-					end
-				end
-			end
-
-			----------------------------------------------------------------
-			-- страж игрока: стоим на месте дольше PlayerStuckTime -> отмена
-			----------------------------------------------------------------
-			local playerSpeed = getSpeed(playerCar) or 0
-			if playerSpeed <= Settings.RivalSpeedEps then
-				RACE.playerStuckTime = RACE.playerStuckTime + dt
-				if RACE.playerStuckTime > Settings.PlayerStuckTime then
-					abortRace("player stuck")
-					return
-				end
-			else
-				RACE.playerStuckTime = 0.0
 			end
 
 			----------------------------------------------------------------
@@ -996,11 +955,83 @@ return function(userSettings)
 			end
 
 			----------------------------------------------------------------
-			-- прогресс соперника (только пока он в гонке)
+			-- страж игрока: стоит 5 секунд -> отмена гонки
+			----------------------------------------------------------------
+			local playerSpeed = getSpeed(playerCar) or 0
+			if playerSpeed <= Settings.RivalSpeedEps then
+				RACE.playerStuck = RACE.playerStuck + dt
+				if RACE.playerStuck >= Settings.PlayerStuckTime then
+					print(string.format("[SR] player stuck for %.1fs\n", RACE.playerStuck))
+					abortRace("player stuck")
+					return
+				end
+			else
+				RACE.playerStuck = 0.0
+			end
+
+			----------------------------------------------------------------
+			-- стартовое объявление лидера
+			----------------------------------------------------------------
+			if RACE.rival ~= nil and Settings.ShowInitialLead and not RACE.leadAnnounced then
+				RACE.leadPendingTimer = RACE.leadPendingTimer - dt
+				if RACE.leadPendingTimer <= 0 then
+					RACE.leadAnnounced = true
+					if RACE.leadState == 1 then
+						showMessage("You are leading now...")
+						print("[SR] initial leadership: player leads\n")
+					elseif RACE.leadState == -1 then
+						showMessage("You are second, hurry up...")
+						print("[SR] initial leadership: rival leads\n")
+					end
+				end
+			end
+
+			----------------------------------------------------------------
+			-- сравнение лидеров (только пока есть соперник)
 			----------------------------------------------------------------
 			if RACE.rival ~= nil then
-				local rivalPos  = RACE.rival:GetOrigin()
+				local rivalPos = RACE.rival:GetOrigin()
+				local newLead = RACE.leadState
 
+				if RACE.playerIdx > RACE.rivalIdx then
+					newLead = 1
+				elseif RACE.playerIdx < RACE.rivalIdx then
+					newLead = -1
+				else
+					local okCmp, dP = pcall(function()
+						return distance(playerPos, RACE.route[RACE.playerIdx][1])
+					end)
+					local okCmp2, dR = pcall(function()
+						return distance(rivalPos, RACE.route[RACE.rivalIdx][1])
+					end)
+					if okCmp and okCmp2 then
+						if dP < dR then
+							newLead = 1
+						elseif dP > dR then
+							newLead = -1
+						end
+					end
+				end
+
+				if newLead ~= RACE.leadState then
+					RACE.leadState = newLead
+					RACE.leadMsgCooldown = Settings.LeadMsgCooldown
+					if newLead == 1 then
+						showMessage("You are leading now...")
+						print("[SR] leadership: player leads\n")
+					elseif newLead == -1 then
+						showMessage("You are second, hurry up...")
+						print("[SR] leadership: rival leads\n")
+					end
+				end
+
+				if RACE.leadMsgCooldown > 0 then
+					RACE.leadMsgCooldown = RACE.leadMsgCooldown - dt
+				end
+
+				----------------------------------------------------------------
+				-- прогресс соперника
+				----------------------------------------------------------------
 				local okRD, dr = pcall(function() return distance(rivalPos, RACE.route[RACE.rivalIdx][1]) end)
 				local rivalSpeed = getSpeed(RACE.rival) or 0
 
@@ -1055,48 +1086,6 @@ return function(userSettings)
 					end
 				else
 					RACE.stuckTime = 0.0
-				end
-			end
-
-			----------------------------------------------------------------
-			-- лидерство: сначала номер чекпоинта, при равенстве - дистанция
-			----------------------------------------------------------------
-			if RACE.rival ~= nil then
-				local newLead = RACE.leadState
-				if RACE.playerIdx > RACE.rivalIdx then
-					newLead = 1
-				elseif RACE.playerIdx < RACE.rivalIdx then
-					newLead = -1
-				elseif okPD and okRD then
-					if dp < dr then
-						newLead = 1
-					elseif dr < dp then
-						newLead = -1
-					end
-				end
-
-				RACE.leadMsgTimer = RACE.leadMsgTimer - dt
-
-				if newLead ~= RACE.leadState then
-					if RACE.leadState == 0 then
-						-- первое определение - молча, статус покажет стартовое сообщение
-						RACE.leadState = newLead
-						print(string.format("[SR] leadership: %s (initial)\n",
-							newLead == 1 and "player leads" or "rival leads"))
-					elseif RACE.leadMsgTimer <= 0 then
-						RACE.leadMsgTimer = Settings.LeadMsgCooldown
-						RACE.leadState = newLead
-						if newLead == 1 then
-							showMessage("You are leading now...")
-							print("[SR] leadership: player leads\n")
-						else
-							showMessage("You are second, hurry up...")
-							print("[SR] leadership: rival leads\n")
-						end
-					else
-						RACE.leadState = newLead
-						print("[SR] leadership change suppressed by cooldown\n")
-					end
 				end
 			end
 		end
