@@ -19,18 +19,31 @@
 -- она бы менялась сразу снова).
 -- ============================================================================
 
-UNLOCK_THE_CAR = false
+UNLOCK_THE_CAR = false	-- фикс бага, чтобы старая машина не могла ехать
+CARS_LIST = { "torino", "rollo", "carla", "mustang", "van", "bruiser", "vette", "ferrazzi_gb" }
+CHECK_ACTIVE_CHASE = true		-- Проверять, ведется ли за игроком активное преследовние
+SWAP_COOLDOWN = 60		  		-- таймаут до следующей смены машины (чтобы не спамили)
+SWAP_COST = 1000		  		-- цена смены машины (должна варьироваться от стоимости машины)
+STORE_FILE = "STORE_FILE.txt"	-- Тут будут хранятся возможные игровые данные 
+COMMON_MSG_SHOW_TIME = 3		-- Сколько показывается сообщение
+
+DEBUG_MODE = 1				-- Режим отладки
+DEBUG_MSG_SHOW_TIME = 2			-- Сколько показывать по времени
+
+-- Список сообщений, выводимых в тексте
+MSG_NOTAIL = "No tail!!!"
+MSG_PLEASE_COMBACK_LATER = "Please come back later..."
 
 local SWAP_SETTINGS = {
 	Enabled = 1,
-	Debug   = 1,
+	Debug   = DEBUG_MODE,
 
 	FadeTime = 2.5,   -- скорость затемнения/проявления экрана, сек
 	FadeWait = 2.5,   -- сколько секунд экран держится чёрным перед спавном
-	Cooldown = 5.0,   -- сек после срабатывания, когда зона не срабатывает снова
+	Cooldown = 60.0,   -- сек после срабатывания, когда зона не срабатывает снова
 
 	-- модели для случайной замены (имена как в CreateCar("ferrazzi_gb", ...)):
-	Cars = { "ferrazzi_gb" },
+	Cars = CARS_LIST,
 
 	-- целевые зоны: четырёхугольники (x, z) - как в PayNSpray
 	Zones = {
@@ -61,9 +74,114 @@ local SWAP_SETTINGS = {
 	},
 }
 
+
+local function write_to_file(filepath, data)
+	-- Записывает данные а файл
+	local f = io.open(filepath, "w")
+	if f then
+		f:write(tostring(data) .. "\n")
+		f:close()
+	end
+end
+
+
+local function read_from_file(path)
+	-- читает даные из файла в переменную
+	local ok, result = pcall(function()
+		local f = io.open(path, "r")
+		if f == nil then return nil end          -- файла нет или не открылся
+		local content = f:read("*a")             -- "*a" = весь файл целиком
+		f:close()
+		return content
+	end)
+	if ok then return result end
+	return nil                                  -- io недоступна - вернём nil
+end
+
+
+local timers = {}   -- name -> seconds left
+
+local function startNamedTimer(name, seconds)
+	timers[name] = seconds
+end
+
+local function updateTimers(dt)
+	for name, left in pairs(timers) do
+		left = left - dt
+		if left <= 0 then
+			timers[name] = nil          -- таймер закончился и самоудаляется
+			print("[TIMER] '" .. name .. "' сработал\n")
+			-- обработка события по имени
+		else
+			timers[name] = left
+		end
+	end
+end
+
+-- использование:
+-- startNamedTimer("round60", 60)
+-- в апдейте: updateTimers(dt)
+-- проверка "жив ли таймер": if timers["round60"] ~= nil then ...
+
+
+
+
 -- ============================================================================
 -- Фабрика модуля: ModInit вызывает SwapCar { Settings = ... }
 -- ============================================================================
+
+
+local function isPursuitActive(playerCar)
+	-- проверка активной погони (именно факт, что игрока в данный момент преследует полиция)
+	-- ВАЖНО: felony уровень нарушений не учитывается
+	-- висит ещё какое-то время, и по нему нельзя судить о факте погони.
+	-- Опираемся на CFelonySystem.GetPursuerCars + IsPursuerCarInPursuit.
+	local pursuers, queryOk, errMsg = nil, false, nil
+
+	local ok1, r1 = pcall(function() return CFelonySystem.GetPursuerCars() end)
+	if ok1 then
+		pursuers, queryOk = r1, true
+	else
+		errMsg = tostring(r1)
+		-- возможно, метод вызывается через двоеточие
+		local ok1b, r1b = pcall(function() return CFelonySystem:GetPursuerCars() end)
+		if ok1b then
+			pursuers, queryOk = r1b, true
+		else
+			errMsg = errMsg .. " | " .. tostring(r1b)
+		end
+	end
+
+	if not queryOk then
+		-- API реально недоступен. Fail-safe = false (разрешить починку):
+		-- лучше дать игроку починиться, чем навсегда заблокировать
+		-- pay'n'spray из-за ошибки вызова.
+		if DEBUG_MODE then
+			print("[PnS] GetPursuerCars unavailable, allowing repair: " .. tostring(errMsg) .. "\n")
+		end
+		return false, 0
+	end
+
+	-- API ответил — это авторитетный источник
+	if type(pursuers) ~= "table" then
+		return false, 0
+	end
+
+	local activeCount = 0
+	for _, car in ipairs(pursuers) do
+		if car ~= nil then
+			local ok2, inPursuit = pcall(function() return CFelonySystem.IsPursuerCarInPursuit(car) end)
+			if not ok2 then
+				ok2, inPursuit = pcall(function() return CFelonySystem:IsPursuerCarInPursuit(car) end)
+			end
+			if ok2 and inPursuit then
+				activeCount = activeCount + 1
+			end
+		end
+	end
+	return activeCount > 0, activeCount
+end
+
 
 return function(userSettings)
 
@@ -159,6 +277,29 @@ return function(userSettings)
 	local PICK_RADIUS    = 4.0   -- радиус проверки "не стоит ли кто-то в точке"
 	local MAX_PICK_TRIES = 40    -- попыток найти чистую точку
 
+
+	local function showMessage(text)
+		local ok, err = pcall(function()
+			gameHUD:ShowScreenMessage(text, COMMON_MSG_SHOW_TIME)
+		end)
+		if not ok then
+			print("[SR] ShowScreenMessage failed: " .. tostring(err) .. "\n")
+		end
+	end
+
+	local function showDebugMessage(text)
+		if DEBUG_MODE then
+			text = string.format( "[DEBUG]: %s", tostring(text))
+			local ok, err = pcall(function()
+				gameHUD:ShowScreenMessage(text, DEBUG_MSG_SHOW_TIME)
+			end)
+			if not ok then
+				print("[SR] ShowScreenMessage failed: " .. tostring(err) .. "\n")
+			end
+		end
+
+	end
+
 	local function isSpotClear(pos, oldPos)
 		-- не слишком близко к старой машине
 		if distance(pos, oldPos) < MIN_CLEAR_DIST then
@@ -199,6 +340,9 @@ return function(userSettings)
 		return nil
 	end
 
+
+
+
 	------------------------------------------------------------------------
 	-- сама замена: старая машина остаётся стоять, новая спавнится в зоне
 	------------------------------------------------------------------------
@@ -207,6 +351,7 @@ return function(userSettings)
 			print("[SWAP] swap aborted: no player car\n")
 			return
 		end
+
 
 		-- запоминаем позицию старой машины (высота нужна для точки спавна)
 		local okP, oldPos = pcall(function() return car:GetOrigin() end)
@@ -218,7 +363,7 @@ return function(userSettings)
 		-- старую машину не трогаем: пусть стоит на месте,
 		-- только снимаем блокировку управления
 		if UNLOCK_THE_CAR == true then
-			-- Нужно чтобы нельзя было заставить старую машину - бесконечно двигаться(как будто залипла клавиша)
+			-- Нужно чтобы нельзя было заставить старую машину бесконечно двигаться(как будто залипла клавиша)
 			unlockCar(car)			
 		end
 
@@ -269,6 +414,9 @@ return function(userSettings)
 	local module = {}
 
 	function module:Update(dt)
+
+		updateTimers(dt) -- пересчитываем таймеры, если они есть
+
 		if S.Enabled == 0 or S.Enabled == false then
 			return
 		end
@@ -280,7 +428,7 @@ return function(userSettings)
 
 		local pos = playerCar:GetOrigin()
 		local zoneIdx = findZoneAt(pos.x, pos.z)
-		local debugOn = (S.Debug or 0) >= 1
+		local DEBUG_MODE = (S.Debug or 0) >= 1
 
 		-- тикаем кулдауны зон
 		for i, t in pairs(ST.zoneCooldown) do
@@ -291,7 +439,7 @@ return function(userSettings)
 		if ST.state == "IDLE" then
 			-- счётчик гудков живёт только внутри зоны
 			if zoneIdx == nil then
-				if ST.hornCount > 0 and debugOn then
+				if ST.hornCount > 0 and DEBUG_MODE then
 					print("[SWAP] left zone, horn counter reset\n")
 				end
 				ST.hornCount = 0
@@ -307,7 +455,7 @@ return function(userSettings)
 			-- гудки считаем только на стоящей машине (как в PnS)
 			local speed = getSpeed(playerCar)
 			if speed ~= nil and speed > SPEED_STOP_EPS then
-				if ST.hornCount > 0 and debugOn then
+				if ST.hornCount > 0 and DEBUG_MODE then
 					print("[SWAP] player moving, horn counter reset\n")
 				end
 				ST.hornCount = 0
@@ -323,7 +471,7 @@ return function(userSettings)
 			local hornDown = (ctrl & IN_HORN) ~= 0
 			if hornDown and not ST.hornWasDown then
 				ST.hornCount = ST.hornCount + 1
-				if debugOn then
+				if DEBUG_MODE then
 					print("[SWAP] horn press: " .. ST.hornCount .. "\n")
 				end
 			end
@@ -331,6 +479,24 @@ return function(userSettings)
 
 			-- три гудка - запускаем смену
 			if ST.hornCount >= 3 then
+
+				-- если копы на хвосте, не производим SWAP 
+				if isPursuitActive(playerCar) and CHECK_ACTIVE_CHASE then
+					showMessage(MSG_NOTAIL)
+					ST.hornCount = 0
+					ST.hornWasDown = false
+					return
+				end
+
+				-- Проверка локального таймера (как если бы он работал один для всех зон)
+				if timers["TIMER_SWAP_COOLDOWN"] ~= nil then
+					showMessage(MSG_PLEASE_COMBACK_LATER)
+					ST.hornCount = 0
+					ST.hornWasDown = false
+					return
+				end
+
+
 				ST.hornCount = 0
 				ST.hornWasDown = false
 
@@ -373,6 +539,7 @@ return function(userSettings)
 				end
 				ST.state = "IDLE"
 				print("[SWAP] done\n")
+				-- startNamedTimer("TIMER_SWAP_COOLDOWN", SWAP_COOLDOWN)
 			end
 		end
 	end
